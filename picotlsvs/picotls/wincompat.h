@@ -2,8 +2,7 @@
 #define WINCOMPAT_H
 
 #include <stdint.h>
-#include <BaseTsd.h>
-typedef SSIZE_T ssize_t;
+#define ssize_t int
 #include <Winsock2.h>
 #include <ws2tcpip.h>
 #include <malloc.h>

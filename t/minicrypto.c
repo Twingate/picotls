@@ -28,17 +28,104 @@
 #include "../deps/picotest/picotest.h"
 #include "../lib/cifra.c"
 #include "../lib/uecc.c"
+#include "picotls/asn1.h"
 #include "test.h"
 
 static void test_secp256r1_key_exchange(void)
 {
     test_key_exchange(&ptls_minicrypto_secp256r1, &ptls_minicrypto_secp256r1);
+
+    /* points that are not on the curve are rejected */
+    ptls_key_exchange_context_t *ctx;
+    ptls_iovec_t pubkey = {NULL}, secret = {NULL};
+    uint8_t offcurve[SECP256R1_PUBLIC_KEY_SIZE];
+    int ret;
+
+    ret = ptls_minicrypto_secp256r1.create(&ptls_minicrypto_secp256r1, &ctx);
+    ok(ret == 0);
+    memcpy(offcurve, ctx->pubkey.base, sizeof(offcurve));
+    offcurve[sizeof(offcurve) - 1] ^= 1;
+    ret = ptls_minicrypto_secp256r1.exchange(&ptls_minicrypto_secp256r1, &pubkey, &secret,
+                                             ptls_iovec_init(offcurve, sizeof(offcurve)));
+    ok(ret != 0);
+    ok(pubkey.base == NULL);
+    ok(secret.base == NULL);
+    ret = ctx->on_exchange(&ctx, 1, &secret, ptls_iovec_init(offcurve, sizeof(offcurve)));
+    ok(ret != 0);
+    ok(ctx == NULL);
+    ok(secret.base == NULL);
 }
 
 static void test_x25519_key_exchange(void)
 {
     test_key_exchange(&ptls_minicrypto_x25519, &ptls_minicrypto_x25519);
 }
+
+#if PTLS_MINICRYPTO_HAVE_X25519MLKEM768
+static void test_x25519mlkem768_key_exchange(void)
+{
+    ptls_key_exchange_algorithm_t *algo = &ptls_minicrypto_x25519mlkem768;
+
+    ok(algo->post_quantum);
+    test_key_exchange(algo, algo);
+
+    ptls_key_exchange_context_t *ctx;
+    ptls_iovec_t pubkey, secret, client_secret;
+    uint8_t badkey[1216], badct[1120];
+    int ret;
+
+    ret = algo->create(algo, &ctx);
+    ok(ret == 0);
+    ok(ctx->pubkey.len == sizeof(badkey));
+
+    /* an encapsulation key with a coefficient that is not reduced modulo q fails the FIPS 203 modulus check */
+    memcpy(badkey, ctx->pubkey.base, sizeof(badkey));
+    badkey[0] = 0xff;
+    badkey[1] |= 0x0f;
+    ret = algo->exchange(algo, &pubkey, &secret, ptls_iovec_init(badkey, sizeof(badkey)));
+    ok(ret == PTLS_ALERT_ILLEGAL_PARAMETER);
+    ok(pubkey.base == NULL);
+    ok(secret.base == NULL);
+
+    /* X25519 outcome being all-zero is rejected */
+    memcpy(badkey, ctx->pubkey.base, sizeof(badkey));
+    memset(badkey + 1184, 0, 32);
+    ret = algo->exchange(algo, &pubkey, &secret, ptls_iovec_init(badkey, sizeof(badkey)));
+    ok(ret == PTLS_ALERT_ILLEGAL_PARAMETER);
+    ok(pubkey.base == NULL);
+    ok(secret.base == NULL);
+
+    ret = algo->exchange(algo, &pubkey, &secret, ctx->pubkey);
+    ok(ret == 0);
+    ok(pubkey.len == sizeof(badct));
+    ok(secret.len == 64);
+
+    memcpy(badct, pubkey.base, sizeof(badct));
+    memset(badct + 1088, 0, 32);
+    ret = ctx->on_exchange(&ctx, 0, &client_secret, ptls_iovec_init(badct, sizeof(badct)));
+    ok(ret == PTLS_ALERT_ILLEGAL_PARAMETER);
+    ok(client_secret.base == NULL);
+
+    /* a corrupt ML-KEM ciphertext is rejected implicitly; a different secret is derived only for the ML-KEM half */
+    memcpy(badct, pubkey.base, sizeof(badct));
+    badct[0] ^= 1;
+    ret = ctx->on_exchange(&ctx, 0, &client_secret, ptls_iovec_init(badct, sizeof(badct)));
+    ok(ret == 0);
+    ok(client_secret.len == 64);
+    ok(memcmp(client_secret.base, secret.base, 32) != 0);
+    ok(memcmp(client_secret.base + 32, secret.base + 32, 32) == 0);
+    free(client_secret.base);
+
+    ret = ctx->on_exchange(&ctx, 1, &client_secret, pubkey);
+    ok(ret == 0);
+    ok(ctx == NULL);
+    ok(memcmp(client_secret.base, secret.base, 64) == 0);
+
+    free(client_secret.base);
+    free(pubkey.base);
+    free(secret.base);
+}
+#endif
 
 static void test_secp256r1_sign(void)
 {
@@ -52,7 +139,7 @@ static void test_secp256r1_sign(void)
     uECC_make_key(pub, signer.key, uECC_secp256r1());
     ptls_buffer_init(&sigbuf, sigbuf_small, sizeof(sigbuf_small));
 
-    ok(secp256r1sha256_sign(&signer.super, NULL, &selected, &sigbuf, ptls_iovec_init(msg, 32),
+    ok(secp256r1sha256_sign(&signer.super, NULL, NULL, &selected, &sigbuf, ptls_iovec_init(msg, 32),
                             (uint16_t[]){PTLS_SIGNATURE_ECDSA_SECP256R1_SHA256}, 1) == 0);
     ok(selected == PTLS_SIGNATURE_ECDSA_SECP256R1_SHA256);
 
@@ -64,7 +151,7 @@ static void test_secp256r1_sign(void)
 static void test_hrr(void)
 {
     ptls_key_exchange_algorithm_t *client_keyex[] = {&ptls_minicrypto_x25519, &ptls_minicrypto_secp256r1, NULL};
-    ptls_context_t client_ctx = {ptls_minicrypto_random_bytes, &ptls_get_time, client_keyex, ptls_minicrypto_cipher_suites};
+    ptls_context_t client_ctx = {ptls_minicrypto_random_bytes, &ptls_get_time, client_keyex, ptls_minicrypto_cipher_suites_all};
     ptls_t *client, *server;
     ptls_buffer_t cbuf, sbuf, decbuf;
     uint8_t cbuf_small[16384], sbuf_small[16384], decbuf_small[16384];
@@ -135,6 +222,57 @@ static void test_hrr(void)
     ptls_free(server);
 }
 
+static void test_asn1_empty_input(void)
+{
+    int decode_error = 0;
+    uint32_t length = 0;
+    size_t last_byte = 0;
+    uint8_t dummy = 0x30;
+
+    ptls_asn1_get_expected_type_and_length(&dummy, 0, 0, 0x30, &length, NULL, &last_byte, &decode_error, NULL);
+    ok(decode_error != 0);
+
+    decode_error = 0;
+    uint8_t buf[2] = {0x30, 0x00};
+    ptls_asn1_get_expected_type_and_length(buf, 2, 2, 0x30, &length, NULL, &last_byte, &decode_error, NULL);
+    ok(decode_error != 0);
+
+    decode_error = 0;
+    ptls_asn1_get_expected_type_and_length(buf, 1, 1, 0x04, &length, NULL, &last_byte, &decode_error, NULL);
+    ok(decode_error != 0);
+}
+
+static size_t build_nested_asn1_sequence(uint8_t *buf, size_t depth)
+{
+    size_t len = 3;
+
+    buf[2 * depth] = 0x04;
+    buf[2 * depth + 1] = 0x01;
+    buf[2 * depth + 2] = 0x00;
+
+    for (size_t i = depth; i != 0; --i) {
+        size_t off = 2 * (i - 1);
+        buf[off] = 0x30;
+        buf[off + 1] = (uint8_t)len;
+        len += 2;
+    }
+
+    return len;
+}
+
+static void test_asn1_recursion(void)
+{
+    uint8_t shallow[3 + 2 * 32];
+    uint8_t too_deep[3 + 2 * 40];
+    size_t len;
+
+    len = build_nested_asn1_sequence(shallow, 32);
+    ok(ptls_asn1_validation(shallow, len, NULL) == 0);
+
+    len = build_nested_asn1_sequence(too_deep, 40);
+    ok(ptls_asn1_validation(too_deep, len, NULL) == PTLS_ERROR_INCORRECT_ASN1_SYNTAX);
+}
+
 DEFINE_FFX_AES128_ALGORITHMS(minicrypto);
 DEFINE_FFX_CHACHA20_ALGORITHMS(minicrypto);
 
@@ -142,6 +280,9 @@ int main(int argc, char **argv)
 {
     subtest("secp256r1", test_secp256r1_key_exchange);
     subtest("x25519", test_x25519_key_exchange);
+#if PTLS_MINICRYPTO_HAVE_X25519MLKEM768
+    subtest("x25519mlkem768", test_x25519mlkem768_key_exchange);
+#endif
     subtest("secp256r1-sign", test_secp256r1_sign);
 
     ptls_iovec_t cert = ptls_iovec_init(SECP256R1_CERTIFICATE, sizeof(SECP256R1_CERTIFICATE) - 1);
@@ -150,20 +291,19 @@ int main(int argc, char **argv)
     ptls_minicrypto_init_secp256r1sha256_sign_certificate(&sign_certificate,
                                                           ptls_iovec_init(SECP256R1_PRIVATE_KEY, SECP256R1_PRIVATE_KEY_SIZE));
 
-    ptls_context_t ctxbuf = {ptls_minicrypto_random_bytes,
-                             &ptls_get_time,
-                             ptls_minicrypto_key_exchanges,
-                             ptls_minicrypto_cipher_suites,
-                             {&cert, 1},
-                             NULL,
-                             NULL,
-                             NULL,
-                             &sign_certificate.super};
+    ptls_context_t ctxbuf = {.random_bytes = ptls_minicrypto_random_bytes,
+                             .get_time = &ptls_get_time,
+                             .key_exchanges = ptls_minicrypto_key_exchanges,
+                             .cipher_suites = ptls_minicrypto_cipher_suites_all,
+                             .certificates = {&cert, 1},
+                             .sign_certificate = &sign_certificate.super};
     ctx = ctx_peer = &ctxbuf;
     ADD_FFX_AES128_ALGORITHMS(minicrypto);
     ADD_FFX_CHACHA20_ALGORITHMS(minicrypto);
 
     subtest("picotls", test_picotls);
+    subtest("asn1-bounds", test_asn1_empty_input);
+    subtest("asn1-recursion", test_asn1_recursion);
     subtest("hrr", test_hrr);
 
     return done_testing();
